@@ -1,0 +1,6 @@
+{
+  "name": "rattle_bech32_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
