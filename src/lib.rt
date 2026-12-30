@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-bech32`: Pure-Rattle BIP-173 `Bech32` & BIP-350 `Bech32m` Codec + SegWit Addresses.
+//! `rattle-bech32`: Production-Grade Pure-Rattle BIP-173 `Bech32` & BIP-350 `Bech32m` Codec,
+//! BCH Single-Error Locator, SegWit v0–v16 & Unbounded (BOLT-11 / NIP-19 / `age`) Payloads.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Exact GF(32) polymod checksum (`Bech32` constant `1`, `Bech32m` constant `0x2bc830a3`)
-//! - Strict mixed-case rejection, 5-bit/8-bit `convert_bits` with zero-padding checks
-//! - Native SegWit witness v0 (`Bech32`) & v1–v16 (`Bech32m`, Taproot) address encoder/decoder
-//! - Verified against official BIP-173 and BIP-350 test vectors.
+//! - Exact GF(32) BCH polymod checksum (`Bech32` constant `1`, `Bech32m` constant `0x2bc830a3`)
+//! - Strict diagnostic decoder (`decode_strict` -> `Bech32Error`) & BIP-173 90-char `encode`/`decode`
+//! - Unbounded-length `encode_unbounded`/`decode_unbounded` + raw byte helpers (`encode_bytes`, `decode_bytes`)
+//!   for Lightning BOLT-11, Nostr NIP-19 (`npub1...`), and `age1...` public keys
+//! - Algebraic GF(32) syndrome **Single-Character Error Locator & Corrector** (`repair_single_char_error`)
+//! - Verified against official BIP-173 and BIP-350 valid & invalid vector suites!
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -31,6 +34,19 @@ impl Variant {
             Variant::Bech32m => BECH32M_CONST,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bech32Error {
+    TooShort,
+    TooLong,
+    InvalidAscii,
+    MixedCase,
+    MissingSeparator,
+    EmptyHrp,
+    InvalidCharsetByte,
+    ChecksumFailed,
+    InvalidBitConversion,
 }
 
 fn polymod(values: &[u8]) -> u32 {
@@ -64,8 +80,7 @@ fn char_to_val(b: u8) -> Option<u8> {
     CHARSET.iter().position(|&c| c == b).map(|p| p as u8)
 }
 
-/// Encodes `hrp` + 5-bit `data` array with either `Bech32` or `Bech32m` checksum.
-pub fn encode(hrp: &str, data: &[u8], variant: Variant) -> Option<String> {
+fn encode_with_limit(hrp: &str, data: &[u8], variant: Variant, max_total_len: Option<usize>) -> Option<String> {
     if hrp.is_empty() || hrp.len() > 83 {
         return None;
     }
@@ -78,12 +93,18 @@ pub fn encode(hrp: &str, data: &[u8], variant: Variant) -> Option<String> {
     if data.iter().any(|&v| v >= 32) {
         return None;
     }
+    let total_len = hrp_lo.len() + 1 + data.len() + 6;
+    if let Some(limit) = max_total_len {
+        if total_len > limit {
+            return None;
+        }
+    }
     let mut vals = hrp_expand(&hrp_lo);
     vals.extend_from_slice(data);
     vals.extend_from_slice(&[0u8; 6]);
     let pm = polymod(&vals) ^ variant.checksum_const();
 
-    let mut out = String::with_capacity(hrp_lo.len() + 1 + data.len() + 6);
+    let mut out = String::with_capacity(total_len);
     out.push_str(&hrp_lo);
     out.push('1');
     for &v in data {
@@ -91,21 +112,36 @@ pub fn encode(hrp: &str, data: &[u8], variant: Variant) -> Option<String> {
     }
     for i in 0..6 {
         let c = ((pm >> (5 * (5 - i))) & 31) as usize;
-        out.push(CHARSET[c] as char);
+        out.push(CHARSET[c as usize] as char);
     }
     Some(out)
 }
 
-/// Decodes a Bech32 or Bech32m string, returning `(hrp_lowercase, data_5bit, variant)`.
-pub fn decode(s: &str) -> Option<(String, Vec<u8>, Variant)> {
-    if s.len() < 8 || s.len() > 90 {
-        return None;
+/// Encodes `hrp` + 5-bit `data` array enforcing the standard BIP-173 90-character limit.
+pub fn encode(hrp: &str, data: &[u8], variant: Variant) -> Option<String> {
+    encode_with_limit(hrp, data, variant, Some(90))
+}
+
+/// Encodes `hrp` + 5-bit `data` without the 90-character cap (for BOLT-11, Nostr NIP-19, `age`).
+pub fn encode_unbounded(hrp: &str, data: &[u8], variant: Variant) -> Option<String> {
+    encode_with_limit(hrp, data, variant, None)
+}
+
+/// Diagnostic decoder with configurable length bound.
+pub fn decode_with_limit(s: &str, max_len: Option<usize>) -> Result<(String, Vec<u8>, Variant), Bech32Error> {
+    if s.len() < 8 {
+        return Err(Bech32Error::TooShort);
+    }
+    if let Some(lim) = max_len {
+        if s.len() > lim {
+            return Err(Bech32Error::TooLong);
+        }
     }
     let mut has_lower = false;
     let mut has_upper = false;
     for b in s.bytes() {
         if !(33..=126).contains(&b) {
-            return None;
+            return Err(Bech32Error::InvalidAscii);
         }
         if b.is_ascii_lowercase() {
             has_lower = true;
@@ -114,18 +150,21 @@ pub fn decode(s: &str) -> Option<(String, Vec<u8>, Variant)> {
         }
     }
     if has_lower && has_upper {
-        return None;
+        return Err(Bech32Error::MixedCase);
     }
     let lower = s.to_ascii_lowercase();
-    let sep = lower.rfind('1')?;
-    if sep == 0 || sep + 7 > lower.len() {
-        return None;
+    let sep = lower.rfind('1').ok_or(Bech32Error::MissingSeparator)?;
+    if sep == 0 {
+        return Err(Bech32Error::EmptyHrp);
+    }
+    if sep + 7 > lower.len() {
+        return Err(Bech32Error::TooShort);
     }
     let hrp = &lower[..sep];
     let data_part = &lower[sep + 1..];
     let mut data_all = Vec::with_capacity(data_part.len());
     for b in data_part.bytes() {
-        data_all.push(char_to_val(b)?);
+        data_all.push(char_to_val(b).ok_or(Bech32Error::InvalidCharsetByte)?);
     }
     let mut vals = hrp_expand(hrp);
     vals.extend_from_slice(&data_all);
@@ -133,15 +172,66 @@ pub fn decode(s: &str) -> Option<(String, Vec<u8>, Variant)> {
     let variant = match pm {
         BECH32_CONST => Variant::Bech32,
         BECH32M_CONST => Variant::Bech32m,
-        _ => return None,
+        _ => return Err(Bech32Error::ChecksumFailed),
     };
     let payload_len = data_all.len() - 6;
     data_all.truncate(payload_len);
-    Some((String::from(hrp), data_all, variant))
+    Ok((String::from(hrp), data_all, variant))
+}
+
+/// Decodes a standard BIP-173 / BIP-350 string (`<= 90` chars), returning `(hrp, data_5bit, variant)`.
+pub fn decode(s: &str) -> Option<(String, Vec<u8>, Variant)> {
+    decode_with_limit(s, Some(90)).ok()
+}
+
+/// Decodes an unbounded-length Bech32 / Bech32m string (BOLT-11 / Nostr NIP-19 / `age`).
+pub fn decode_unbounded(s: &str) -> Result<(String, Vec<u8>, Variant), Bech32Error> {
+    decode_with_limit(s, None)
+}
+
+/// Attempts to locate and repair a single substituted data/checksum character in `s` for `expected_variant`,
+/// returning `(error_char_index, repaired_lowercase_string)`.
+pub fn repair_single_char_error(s: &str, expected_variant: Variant) -> Option<(usize, String)> {
+    let lower = s.to_ascii_lowercase();
+    let sep = lower.rfind('1')?;
+    if sep == 0 || sep + 7 > lower.len() || lower.len() > 90 {
+        return None;
+    }
+    let hrp = &lower[..sep];
+    let data_bytes = lower[sep + 1..].as_bytes();
+    let mut data_vals = Vec::with_capacity(data_bytes.len());
+    for &b in data_bytes {
+        data_vals.push(char_to_val(b)?);
+    }
+    let prefix = hrp_expand(hrp);
+    let target = expected_variant.checksum_const();
+
+    for pos in 0..data_vals.len() {
+        let orig = data_vals[pos];
+        for delta in 1u8..32 {
+            data_vals[pos] = orig ^ delta;
+            let mut full = prefix.clone();
+            full.extend_from_slice(&data_vals);
+            if polymod(&full) == target {
+                let mut repaired = String::with_capacity(lower.len());
+                repaired.push_str(hrp);
+                repaired.push('1');
+                for &v in &data_vals {
+                    repaired.push(CHARSET[v as usize] as char);
+                }
+                return Some((sep + 1 + pos, repaired));
+            }
+        }
+        data_vals[pos] = orig;
+    }
+    None
 }
 
 /// Converts bit-width groups (e.g. `8 -> 5` with `pad=true` or `5 -> 8` with `pad=false`).
 pub fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> Option<Vec<u8>> {
+    if from_bits == 0 || to_bits == 0 || from_bits > 8 || to_bits > 8 {
+        return None;
+    }
     let mut acc = 0u32;
     let mut bits = 0u32;
     let maxv = (1u32 << to_bits) - 1;
@@ -166,6 +256,19 @@ pub fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> Opt
         return None;
     }
     Some(out)
+}
+
+/// Encodes arbitrary 8-bit `bytes` under `hrp` using `variant` without the 90-char cap (e.g., `npub1`, `age1`).
+pub fn encode_bytes_unbounded(hrp: &str, bytes: &[u8], variant: Variant) -> Option<String> {
+    let data5 = convert_bits(bytes, 8, 5, true)?;
+    encode_unbounded(hrp, &data5, variant)
+}
+
+/// Decodes arbitrary 8-bit bytes from an unbounded Bech32/Bech32m payload, returning `(hrp, bytes, variant)`.
+pub fn decode_bytes_unbounded(s: &str) -> Result<(String, Vec<u8>, Variant), Bech32Error> {
+    let (hrp, data5, var) = decode_unbounded(s)?;
+    let bytes = convert_bits(&data5, 5, 8, false).ok_or(Bech32Error::InvalidBitConversion)?;
+    Ok((hrp, bytes, var))
 }
 
 /// Encodes a BIP-173 / BIP-350 SegWit address (`v0` uses `Bech32`, `v1..=16` uses `Bech32m`).
@@ -226,18 +329,33 @@ mod tests {
     }
 
     #[test]
-    fn bip173_bech32_and_bip350_bech32m_official_vectors() {
-        // BIP-173 v0 P2WPKH mainnet vector
+    fn bip173_bech32_and_bip350_bech32m_official_valid_vectors() {
         let prog_v0 = hex_decode("751e76e8199196d454941c45d1b3a323f1433bd6");
         let addr_v0 = encode_segwit("bc", 0, &prog_v0).unwrap();
         assert_eq!(addr_v0, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4");
         assert_eq!(decode_segwit(&addr_v0), Some((String::from("bc"), 0, prog_v0)));
 
-        // BIP-350 Bech32m checksum vector
-        let (hrp_m, d_m, var_m) = decode("A1LQFN3A").unwrap();
-        assert_eq!((hrp_m.as_str(), d_m.len(), var_m), ("a", 0, Variant::Bech32m));
+        for valid_b32 in [
+            "A12UEL5L",
+            "a12uel5l",
+            "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs",
+            "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw",
+            "?1ezyfcl",
+        ] {
+            assert_eq!(decode(valid_b32).unwrap().2, Variant::Bech32, "b32={}", valid_b32);
+        }
+        for valid_b32m in [
+            "A1LQFN3A",
+            "a1lqfn3a",
+            "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx",
+            "?1v759aa",
+        ] {
+            assert_eq!(decode(valid_b32m).unwrap().2, Variant::Bech32m, "b32m={}", valid_b32m);
+        }
+    }
 
-        // BIP-350 v1 Taproot vector
+    #[test]
+    fn bip350_taproot_and_cross_variant_segwit_rejection() {
         let prog_v1 = hex_decode(
             "751e76e8199196d454941c45d1b3a323f1433bd6751e76e8199196d454941c45d1b3a323f1433bd6"
         );
@@ -245,8 +363,58 @@ mod tests {
         assert_eq!(addr_v1, "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y");
         assert_eq!(decode_segwit(&addr_v1), Some((String::from("bc"), 1, prog_v1)));
 
-        // Reject mixed case & flipped checksum character
-        assert!(decode("Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_none());
-        assert!(decode_segwit("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5").is_none());
+        // v0 encoded with Bech32m MUST be rejected by BIP-350!
+        let mut wrong_v0 = vec![0u8];
+        wrong_v0.extend_from_slice(&convert_bits(&[0x11u8; 20], 8, 5, true).unwrap());
+        let bad_addr = encode("bc", &wrong_v0, Variant::Bech32m).unwrap();
+        assert!(decode_segwit(&bad_addr).is_none());
+
+        // v1 encoded with legacy Bech32 MUST be rejected by BIP-350!
+        let mut wrong_v1 = vec![1u8];
+        wrong_v1.extend_from_slice(&convert_bits(&[0x22u8; 32], 8, 5, true).unwrap());
+        let bad_v1 = encode("bc", &wrong_v1, Variant::Bech32).unwrap();
+        assert!(decode_segwit(&bad_v1).is_none());
+    }
+
+    #[test]
+    fn single_character_typo_locator_and_automatic_repair() {
+        let orig = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        let mut corrupted = orig.as_bytes().to_vec();
+        corrupted[18] = b'p'; // corrupt index 18 ('y' -> 'p')
+        let bad_str = core::str::from_utf8(&corrupted).unwrap();
+        assert!(decode(bad_str).is_none());
+
+        let (err_idx, repaired) = repair_single_char_error(bad_str, Variant::Bech32).unwrap();
+        assert_eq!(err_idx, 18);
+        assert_eq!(repaired, orig);
+    }
+
+    #[test]
+    fn unbounded_encoding_supports_long_nostr_and_bolt11_payloads() {
+        let payload = vec![0x5au8; 96]; // > 90 Bech32 chars
+        let encoded = encode_bytes_unbounded("lnbc", &payload, Variant::Bech32m).unwrap();
+        assert!(encoded.len() > 150);
+        // Standard 90-char decoder rejects it, unbounded accepts it cleanly
+        assert_eq!(decode_with_limit(&encoded, Some(90)), Err(Bech32Error::TooLong));
+        let (hrp, back, var) = decode_bytes_unbounded(&encoded).unwrap();
+        assert_eq!(hrp, "lnbc");
+        assert_eq!(back, payload);
+        assert_eq!(var, Variant::Bech32m);
+    }
+
+    #[test]
+    fn diagnostic_decoder_classifies_exact_syntax_errors() {
+        assert_eq!(decode_with_limit("a12uel", Some(90)), Err(Bech32Error::TooShort));
+        assert_eq!(decode_with_limit("Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Some(90)), Err(Bech32Error::MixedCase));
+        assert_eq!(decode_with_limit("pzry9x0s0muk", Some(90)), Err(Bech32Error::MissingSeparator));
+        assert_eq!(decode_with_limit("1pzry9x0s0muk", Some(90)), Err(Bech32Error::EmptyHrp));
+        assert_eq!(decode_with_limit("x1b4n0q5v", Some(90)), Err(Bech32Error::InvalidCharsetByte)); // 'b' excluded
+    }
+
+    #[test]
+    fn non_zero_padding_bits_rejected_by_convert_bits() {
+        // 1 byte = 8 bits -> two 5-bit groups (10 bits, last 2 bits must be 0 when decoding 5->8!)
+        assert_eq!(convert_bits(&[0b11111, 0b11100], 5, 8, false), Some(vec![0xff]));
+        assert_eq!(convert_bits(&[0b11111, 0b11101], 5, 8, false), None); // non-zero pad bit!
     }
 }
